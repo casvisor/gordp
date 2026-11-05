@@ -302,7 +302,7 @@ func runClipboardWatch(c *gordp.Client, imagePath string, filePath string, watch
 			fmt.Fprintf(os.Stderr, "clip file: %v\n", err)
 			return
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		info, _ := f.Stat()
 		offer.Files = []gordp.ClipboardFile{{Name: filepath.Base(filePath), Size: info.Size(), WriteTime: info.ModTime(), Content: f}}
 	}
