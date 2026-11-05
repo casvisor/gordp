@@ -13,9 +13,9 @@
 // limitations under the License.
 
 // Package cliprdr builds and parses the clipboard virtual channel protocol
-// (MS-RDPECLIP) carried on the "cliprdr" static virtual channel. It covers the
-// text path a bastion needs: the capability/monitor handshake, format-list
-// exchange and format-data request/response for CF_UNICODETEXT.
+// (MS-RDPECLIP) carried on the "cliprdr" static virtual channel: the
+// capability/monitor handshake, format-list exchange, format-data
+// request/response, and the file contents a copied file is streamed with.
 package cliprdr
 
 import (
@@ -32,6 +32,8 @@ const (
 	MsgFormatDataRequest  = 0x0004
 	MsgFormatDataResponse = 0x0005
 	MsgClipCaps           = 0x0007
+	MsgFileContentsReq    = 0x0008
+	MsgFileContentsResp   = 0x0009
 )
 
 // CLIPRDR_HEADER message flags.
@@ -44,12 +46,23 @@ const (
 // Standard Windows clipboard format IDs.
 const (
 	CfText        = 1
+	CfDib         = 8
 	CfUnicodeText = 13
+)
+
+// Names of the registered formats for images and copied files.
+const (
+	FormatPNG          = "PNG"
+	FormatFileGroup    = "FileGroupDescriptorW"
+	FormatFileContents = "FileContents"
 )
 
 // General capability flags (CLIPRDR_GENERAL_CAPABILITY.generalFlags).
 const (
-	capUseLongFormatNames = 0x00000002
+	capUseLongFormatNames  = 0x00000002
+	CapStreamFileclip      = 0x00000004
+	CapFileclipNoFilePaths = 0x00000008
+	CapHugeFileSupport     = 0x00000020
 )
 
 const (
@@ -104,6 +117,12 @@ func BuildCaps(longFormat bool) []byte {
 	if longFormat {
 		flags = capUseLongFormatNames
 	}
+	return BuildCapsFlags(flags)
+}
+
+// BuildCapsFlags builds a Clipboard Capabilities PDU with the given general
+// capability flags.
+func BuildCapsFlags(flags uint32) []byte {
 	body := core.NewWriter()
 	body.WriteUint16LE(1) // cCapabilitiesSets
 	body.WriteUint16LE(0) // pad
@@ -118,50 +137,78 @@ func BuildCaps(longFormat bool) []byte {
 // ServerSupportsLongFormat reads a server Clipboard Capabilities PDU body and
 // reports whether it advertised CB_USE_LONG_FORMAT_NAMES.
 func ServerSupportsLongFormat(body []byte) bool {
+	return ServerCapsFlags(body)&capUseLongFormatNames != 0
+}
+
+// ServerCapsFlags returns the general capability flags of a server Clipboard
+// Capabilities PDU body.
+func ServerCapsFlags(body []byte) uint32 {
 	r := core.NewReader(body)
 	count, err := r.ReadUint16LE()
 	if err != nil {
-		return false
+		return 0
 	}
 	if _, err := r.ReadUint16LE(); err != nil { // pad
-		return false
+		return 0
 	}
 	for i := 0; i < int(count); i++ {
 		setType, err := r.ReadUint16LE()
 		if err != nil {
-			return false
+			return 0
 		}
 		setLen, err := r.ReadUint16LE()
 		if err != nil || setLen < 4 {
-			return false
+			return 0
 		}
 		setBody, err := r.ReadBytes(int(setLen) - 4)
 		if err != nil {
-			return false
+			return 0
 		}
 		if setType == capsTypeGeneral && len(setBody) >= 8 {
-			flags := core.NewReader(setBody[4:8])
-			f, _ := flags.ReadUint32LE()
-			return f&capUseLongFormatNames != 0
+			f, _ := core.NewReader(setBody[4:8]).ReadUint32LE()
+			return f
 		}
 	}
-	return false
+	return 0
 }
 
-// BuildFormatList builds a Format List PDU announcing the given format IDs. It
-// uses long or short format names depending on longFormat; format names are
-// left empty, which is valid for the standard formats.
+// Format is one clipboard format: a standard format ID, or a registered one
+// that the other end knows by name.
+type Format struct {
+	ID   uint32
+	Name string
+}
+
+// BuildFormatList builds a Format List PDU announcing the given standard format
+// IDs, with empty names.
 func BuildFormatList(formatIDs []uint32, longFormat bool) []byte {
+	formats := make([]Format, len(formatIDs))
+	for i, id := range formatIDs {
+		formats[i] = Format{ID: id}
+	}
+	return BuildFormats(formats, longFormat)
+}
+
+// BuildFormats builds a Format List PDU announcing formats, with long or short
+// format names depending on longFormat.
+func BuildFormats(formats []Format, longFormat bool) []byte {
 	body := core.NewWriter()
-	if longFormat {
-		for _, id := range formatIDs {
-			body.WriteUint32LE(id)
-			body.WriteUint16LE(0) // empty UTF-16 name, null terminator only
-		}
-	} else {
-		for _, id := range formatIDs {
-			body.WriteUint32LE(id)
-			body.Write(make([]byte, 32)) // 32-byte fixed name field, empty
+	for _, f := range formats {
+		body.WriteUint32LE(f.ID)
+		name := utf16.Encode([]rune(f.Name))
+		if longFormat {
+			for _, u := range name {
+				body.WriteUint16LE(u)
+			}
+			body.WriteUint16LE(0)
+		} else {
+			// 32-byte fixed name field: as many UTF-16 units as fit, null padded.
+			field := make([]byte, 32)
+			for i := 0; i < len(name) && i < 15; i++ {
+				field[2*i] = byte(name[i])
+				field[2*i+1] = byte(name[i] >> 8)
+			}
+			body.Write(field)
 		}
 	}
 	return build(MsgFormatList, 0, body.Bytes())
@@ -170,6 +217,16 @@ func BuildFormatList(formatIDs []uint32, longFormat bool) []byte {
 // ParseFormatList returns the format IDs in a Format List PDU body.
 func ParseFormatList(body []byte, longFormat bool) []uint32 {
 	var ids []uint32
+	for _, f := range ParseFormats(body, longFormat, false) {
+		ids = append(ids, f.ID)
+	}
+	return ids
+}
+
+// ParseFormats returns the formats in a Format List PDU body. asciiNames is
+// the CB_ASCII_NAMES header flag, which only applies to short format names.
+func ParseFormats(body []byte, longFormat bool, asciiNames bool) []Format {
+	var formats []Format
 	r := core.NewReader(body)
 	if longFormat {
 		for r.Remaining() >= 4 {
@@ -177,14 +234,15 @@ func ParseFormatList(body []byte, longFormat bool) []uint32 {
 			if err != nil {
 				break
 			}
-			ids = append(ids, id)
-			// Skip the null-terminated UTF-16 name.
+			var name []uint16
 			for {
 				u, err := r.ReadUint16LE()
 				if err != nil || u == 0 {
 					break
 				}
+				name = append(name, u)
 			}
+			formats = append(formats, Format{ID: id, Name: string(utf16.Decode(name))})
 		}
 	} else {
 		for r.Remaining() >= 36 {
@@ -192,13 +250,26 @@ func ParseFormatList(body []byte, longFormat bool) []uint32 {
 			if err != nil {
 				break
 			}
-			if err := r.Skip(32); err != nil {
+			field, err := r.ReadBytes(32)
+			if err != nil {
 				break
 			}
-			ids = append(ids, id)
+			formats = append(formats, Format{ID: id, Name: shortFormatName(field, asciiNames)})
 		}
 	}
-	return ids
+	return formats
+}
+
+func shortFormatName(field []byte, ascii bool) string {
+	if ascii {
+		for i, b := range field {
+			if b == 0 {
+				return string(field[:i])
+			}
+		}
+		return string(field)
+	}
+	return DecodeText(field)
 }
 
 // BuildFormatListResponse builds a Format List Response PDU.

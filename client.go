@@ -107,6 +107,13 @@ type Client struct {
 	// OnClipboard, if set, is called with text copied to the remote host's
 	// clipboard, for syncing it to the local or browser clipboard.
 	OnClipboard func(text string)
+	// OnClipboardData, if set, is called with what was copied on the remote
+	// host: text, an image, or a list of files whose contents are read with
+	// ReadClipboardFile. It replaces OnClipboard.
+	OnClipboardData func(data *Clipboard)
+	// OnClipboardOffered, if set, is called when the remote host has taken the
+	// clipboard offered with SetClipboardData, so pasting there gets it.
+	OnClipboardOffered func()
 	// OnGFXPDU, if set, is called with every decompressed graphics pipeline
 	// PDU (header included) before it is handled, for session recording.
 	OnGFXPDU func(pdu []byte)

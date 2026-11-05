@@ -39,7 +39,7 @@ tested against a default-configuration Windows Server 2022:
 - [x] Mouse cursor shapes, including large cursors on scaled desktops
 - [x] Input: fast-path mouse (move, buttons, wheel) and keyboard (scancode, unicode)
 - [x] Virtual channels: static channels and dynamic channels (drdynvc)
-- [x] Clipboard (text, both directions) and display resize
+- [x] Clipboard (text, images and files, both directions) and display resize
 - [x] Drive redirection: a local directory appears as `\\tsclient\<name>`, with
       read-only / write-only modes and audit events for every file operation
 - [ ] RemoteApp

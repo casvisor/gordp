@@ -64,11 +64,7 @@ type vcState struct {
 	dvc *dvcState
 
 	// Clipboard (MS-RDPECLIP) state.
-	clipUseLong     bool   // long format names negotiated with the server
-	clipReady       bool   // the monitor-ready handshake completed
-	clipCapsSent    bool   // client capabilities PDU has been sent
-	clipPending     string // text offered to the remote host
-	clipHavePending bool
+	clip clipState
 
 	// Device redirection (MS-RDPEFS) protocol minor version agreed with the server.
 	rdpdrMinor uint16

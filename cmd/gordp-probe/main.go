@@ -19,10 +19,13 @@
 package main
 
 import (
+	"bytes"
 	"flag"
 	"fmt"
 	"image/png"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	gordp "github.com/casvisor/gordp"
@@ -39,6 +42,9 @@ func main() {
 	record := flag.String("record", "", "record fast-path updates during the pump to this file (replay with gordp-replay)")
 	resize := flag.String("resize", "", "request a desktop resize to WxH (e.g. 1600x900) and verify")
 	clip := flag.Bool("clip", false, "run a clipboard round-trip self-test (read remote clipboard, write to it)")
+	clipImage := flag.String("clip-image", "", "offer this PNG to the remote clipboard")
+	clipFile := flag.String("clip-file", "", "offer this file to the remote clipboard")
+	clipWatch := flag.Duration("clip-watch", 0, "after offering, keep the session this long, saving what the remote host copies")
 	size := flag.String("size", "", "initial desktop size WxH (default 1024x768)")
 	scale := flag.Int("scale", 0, "desktop scale factor in percent (100 to 500)")
 	flag.Parse()
@@ -160,6 +166,9 @@ func main() {
 		runResizeTest(c, *resize)
 	}
 
+	if *clipImage != "" || *clipFile != "" || *clipWatch > 0 {
+		runClipboardWatch(c, *clipImage, *clipFile, *clipWatch)
+	}
 	if *clip {
 		runClipboardTest(c)
 	}
@@ -218,4 +227,88 @@ func runClipboardTest(c *gordp.Client) {
 		fmt.Printf("  read test:         got %q from remote\n", got)
 	default:
 	}
+}
+
+// runClipboardWatch offers an image or a file to the remote clipboard, then
+// saves whatever the remote host copies: text and images are printed and saved
+// as gordp-clip-<n>.png, files are read into gordp-clip-<n>/.
+func runClipboardWatch(c *gordp.Client, imagePath string, filePath string, watch time.Duration) {
+	n := 0
+	c.OnClipboardOffered = func() { fmt.Printf("  offer taken by the remote host\n") }
+	c.OnClipboardData = func(data *gordp.Clipboard) {
+		n++
+		fmt.Printf("  remote clipboard %d: text %q, image %v, %d files\n", n, data.Text, data.Image != nil, len(data.Files))
+		if data.Image != nil {
+			name := fmt.Sprintf("gordp-clip-%d.png", n)
+			if f, err := os.Create(name); err == nil {
+				_ = png.Encode(f, data.Image)
+				_ = f.Close()
+				fmt.Printf("    image %v saved to %s\n", data.Image.Bounds().Size(), name)
+			}
+		}
+		dir := fmt.Sprintf("gordp-clip-%d", n)
+		for i, file := range data.Files {
+			fmt.Printf("    file %q size %d dir %v\n", file.Name, file.Size, file.Dir)
+			path := filepath.Join(dir, filepath.FromSlash(strings.ReplaceAll(file.Name, "\\", "/")))
+			if file.Dir {
+				_ = os.MkdirAll(path, 0o755)
+				continue
+			}
+			_ = os.MkdirAll(filepath.Dir(path), 0o755)
+			out, err := os.Create(path)
+			if err != nil {
+				continue
+			}
+			var read func(offset int64)
+			read = func(offset int64) {
+				err := c.ReadClipboardFile(i, offset, 1<<20, func(chunk []byte, err error) {
+					if err != nil {
+						fmt.Printf("    %s: %v\n", file.Name, err)
+						_ = out.Close()
+						return
+					}
+					_, _ = out.Write(chunk)
+					if len(chunk) == 0 || offset+int64(len(chunk)) >= file.Size {
+						_ = out.Close()
+						fmt.Printf("    %s: read %d bytes into %s\n", file.Name, offset+int64(len(chunk)), path)
+						return
+					}
+					read(offset + int64(len(chunk)))
+				})
+				if err != nil {
+					_ = out.Close()
+				}
+			}
+			read(0)
+		}
+	}
+	_, _ = c.PumpUpdates(3 * time.Second)
+
+	offer := &gordp.Clipboard{}
+	if imagePath != "" {
+		data, err := os.ReadFile(imagePath)
+		if err == nil {
+			offer.Image, err = png.Decode(bytes.NewReader(data))
+			offer.PNG = data
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "clip image: %v\n", err)
+			return
+		}
+	}
+	if filePath != "" {
+		f, err := os.Open(filePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "clip file: %v\n", err)
+			return
+		}
+		defer f.Close()
+		info, _ := f.Stat()
+		offer.Files = []gordp.ClipboardFile{{Name: filepath.Base(filePath), Size: info.Size(), WriteTime: info.ModTime(), Content: f}}
+	}
+	if offer.Image != nil || len(offer.Files) > 0 {
+		_ = c.SetClipboardData(offer)
+		fmt.Printf("  offered image %v, %d files\n", offer.Image != nil, len(offer.Files))
+	}
+	_, _ = c.PumpUpdates(max(watch, 2*time.Second))
 }
