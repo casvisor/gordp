@@ -20,6 +20,7 @@
 package x224
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/casvisor/gordp/core"
@@ -35,6 +36,11 @@ const (
 	ProtocolHybridEx uint32 = 0x00000008
 )
 
+// ErrStandardRDPSecurity is returned when the server only accepts standard RDP
+// security, which happens when its security layer is set to RDP and Network
+// Level Authentication is not required.
+var ErrStandardRDPSecurity = errors.New("x224: the server only allows the standard RDP security layer, which is not supported; on the server, require Network Level Authentication, or set the RDP security layer to Negotiate or SSL (TLS)")
+
 const (
 	tpduConnectionRequest = 0xE0
 	tpduConnectionConfirm = 0xD0
@@ -43,6 +49,9 @@ const (
 	negTypeRequest  = 0x01
 	negTypeResponse = 0x02
 	negTypeFailure  = 0x03
+
+	failureSSLNotAllowed      = 0x00000002
+	failureSSLCertNotOnServer = 0x00000003
 )
 
 // Layer wraps a TPKT layer with the X.224 framing.
@@ -112,10 +121,10 @@ func (l *Layer) readConnectionConfirm() error {
 	}
 
 	// The negotiation response/failure is optional but Windows always sends
-	// it when the client asked for something other than standard RDP.
+	// it when the client asked for something other than standard RDP. A
+	// server that leaves it out only speaks standard RDP security.
 	if r.Remaining() == 0 {
-		l.SelectedProtocol = 0
-		return nil
+		return ErrStandardRDPSecurity
 	}
 
 	negType, err := r.ReadByte()
@@ -135,9 +144,15 @@ func (l *Layer) readConnectionConfirm() error {
 
 	switch negType {
 	case negTypeResponse:
+		if value&(ProtocolSSL|ProtocolHybrid|ProtocolHybridEx) == 0 {
+			return ErrStandardRDPSecurity
+		}
 		l.SelectedProtocol = value
 		return nil
 	case negTypeFailure:
+		if value == failureSSLNotAllowed || value == failureSSLCertNotOnServer {
+			return fmt.Errorf("%w (%s)", ErrStandardRDPSecurity, failureReason(value))
+		}
 		return fmt.Errorf("x224: server rejected negotiation: %s", failureReason(value))
 	default:
 		return fmt.Errorf("x224: unexpected negotiation type 0x%02x", negType)
@@ -179,9 +194,9 @@ func failureReason(code uint32) string {
 	switch code {
 	case 0x00000001:
 		return "SSL_REQUIRED_BY_SERVER"
-	case 0x00000002:
+	case failureSSLNotAllowed:
 		return "SSL_NOT_ALLOWED_BY_SERVER"
-	case 0x00000003:
+	case failureSSLCertNotOnServer:
 		return "SSL_CERT_NOT_ON_SERVER"
 	case 0x00000004:
 		return "INCONSISTENT_FLAGS"
