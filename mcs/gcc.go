@@ -61,13 +61,16 @@ type ClientConfig struct {
 	// assigns an ID to each and returns them, in the same order, in
 	// ServerData.ChannelIDs.
 	Channels []ChannelDef
+	// EncryptionMethods are offered for Standard RDP Security; zero over TLS
+	// and CredSSP.
+	EncryptionMethods uint32
 }
 
 // buildClientData assembles the TS_UD_CS_* blocks that go in the GCC userData.
 func buildClientData(cfg ClientConfig) []byte {
 	w := core.NewWriter()
 	writeClientCoreData(w, cfg)
-	writeClientSecurityData(w)
+	writeClientSecurityData(w, cfg.EncryptionMethods)
 	writeClientNetworkData(w, cfg.Channels)
 	writeClientClusterData(w)
 	return w.Bytes()
@@ -143,12 +146,11 @@ func DeviceScaleFactor(scale uint32) uint32 {
 	}
 }
 
-func writeClientSecurityData(w *core.Writer) {
+func writeClientSecurityData(w *core.Writer, methods uint32) {
 	const length = 12
 	writeUserDataHeader(w, csSecurity, length)
-	// We run over TLS/CredSSP, so no RDP-level encryption.
-	w.WriteUint32LE(0) // encryptionMethods
-	w.WriteUint32LE(0) // extEncryptionMethods
+	w.WriteUint32LE(methods) // encryptionMethods
+	w.WriteUint32LE(0)       // extEncryptionMethods
 }
 
 func writeClientNetworkData(w *core.Writer, channels []ChannelDef) {
@@ -202,6 +204,10 @@ type ServerData struct {
 	// carry no basic security header.
 	EncryptionMethod uint32
 	EncryptionLevel  uint32
+	// ServerRandom and ServerCertificate are sent only under Standard RDP
+	// Security.
+	ServerRandom      []byte
+	ServerCertificate []byte
 }
 
 // parseConferenceCreateResponse walks the GCC CCResp header and returns the
@@ -325,7 +331,22 @@ func parseServerSecurityData(body []byte, sd *ServerData) error {
 	}
 	sd.EncryptionMethod = method
 	sd.EncryptionLevel = level
-	return nil
+	if method == 0 && level == 0 {
+		return nil
+	}
+	randomLen, err := r.ReadUint32LE()
+	if err != nil {
+		return err
+	}
+	certLen, err := r.ReadUint32LE()
+	if err != nil {
+		return err
+	}
+	if sd.ServerRandom, err = r.ReadBytes(int(randomLen)); err != nil {
+		return err
+	}
+	sd.ServerCertificate, err = r.ReadBytes(int(certLen))
+	return err
 }
 
 // fixedUTF16 encodes s as little-endian UTF-16 padded or truncated to size

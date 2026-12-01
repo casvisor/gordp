@@ -70,6 +70,13 @@ func (l *Layer) Write(payload []byte) error {
 	return err
 }
 
+// WriteRaw writes bytes that carry their own framing, such as a fast-path
+// input PDU.
+func (l *Layer) WriteRaw(b []byte) error {
+	_, err := l.conn.Write(b)
+	return err
+}
+
 // PDU is one framed message read from the transport.
 type PDU struct {
 	// FastPath is true when the PDU is a fast-path update, false when it is
@@ -77,6 +84,9 @@ type PDU struct {
 	FastPath bool
 	// Header is the first byte for a fast-path PDU, carrying its flags.
 	Header byte
+	// SecFlags are the security header flags of a slow-path PDU under
+	// Standard RDP Security.
+	SecFlags uint16
 	// Payload is the message body after the framing header.
 	Payload []byte
 }

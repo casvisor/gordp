@@ -50,7 +50,14 @@ type LoginInfo struct {
 func BuildClientInfo(info LoginInfo) []byte {
 	w := core.NewWriter()
 	writeSecurityHeader(w, SecInfoPkt)
+	w.Write(BuildClientInfoBody(info))
+	return w.Bytes()
+}
 
+// BuildClientInfoBody builds the Client Info PDU without its security header,
+// which the caller adds (and, under Standard RDP Security, encrypts).
+func BuildClientInfoBody(info LoginInfo) []byte {
+	w := core.NewWriter()
 	flags := uint32(infoMouse | infoDisableCtrlAltDel | infoAutoLogon | infoUnicode |
 		infoMaximizeShell | infoLogonNotify | infoEnableWindowsKey | infoLogonErrors)
 

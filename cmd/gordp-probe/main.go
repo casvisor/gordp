@@ -47,6 +47,7 @@ func main() {
 	clipWatch := flag.Duration("clip-watch", 0, "after offering, keep the session this long, saving what the remote host copies")
 	size := flag.String("size", "", "initial desktop size WxH (default 1024x768)")
 	scale := flag.Int("scale", 0, "desktop scale factor in percent (100 to 500)")
+	standard := flag.Bool("standard", false, "fall back to Standard RDP Security when the server refuses TLS")
 	flag.Parse()
 
 	if *addr == "" || *user == "" {
@@ -67,6 +68,9 @@ func main() {
 		opts = append(opts, gordp.WithScaleFactor(*scale))
 	}
 	pointers := 0
+	if *standard {
+		opts = append(opts, gordp.WithStandardRDPSecurity())
+	}
 	c := gordp.NewClient(*addr, *domain, *user, *pass, opts...)
 	c.OnPointer = func(p *gordp.Pointer) {
 		pointers++
@@ -82,6 +86,7 @@ func main() {
 
 	fmt.Printf("OK: session active (NLA + MCS + login + licensing + capabilities)\n")
 	fmt.Printf("  selected protocol: 0x%08x\n", c.SelectedProtocol())
+	fmt.Printf("  standard security: %v\n", c.StandardRDPSecurity())
 	fmt.Printf("  server cert sha256: %s\n", c.ServerCertFingerprint())
 	fmt.Printf("  mcs user channel:  %d\n", c.UserChannel())
 	fmt.Printf("  mcs i/o channel:   %d\n", c.IOChannel())

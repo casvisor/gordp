@@ -21,10 +21,15 @@ tested against a default-configuration Windows Server 2022:
 - [x] TPKT framing and fast-path PDU detection
 - [x] X.224 connection negotiation (requests CredSSP / TLS)
 - [x] TLS transport with optional certificate pinning
+- [x] Standard RDP Security (opt-in with `WithStandardRDPSecurity`) for servers
+      whose security layer is set to RDP: RSA key exchange, RC4 at the 40, 56
+      and 128-bit levels, Triple DES at the FIPS level, MACs and key updates,
+      with the server's RSA key pinned like a TLS certificate
 - [x] CredSSP / NLA: NTLMv2 via [go-msrpc](https://github.com/oiweiwei/go-msrpc),
       public-key binding with client nonce, password delegation
 - [x] MCS connect (GCC conference create), erect domain, attach user, channel join
-- [x] Client info (login) PDU and licensing (valid-client / admin mode)
+- [x] Client info (login) PDU and licensing: valid-client (admin mode) and the
+      license request / platform challenge exchange
 - [x] Capability exchange (demand/confirm active) and connection finalization
       (synchronize, control, font list/map) — the session reaches the active state
 - [x] Fast-path (and slow-path) bitmap update reception, framebuffer compositing

@@ -20,6 +20,7 @@ import (
 
 	"github.com/casvisor/gordp/bitmap"
 	"github.com/casvisor/gordp/pdu"
+	"github.com/casvisor/gordp/sec"
 	"github.com/casvisor/gordp/tpkt"
 )
 
@@ -159,6 +160,11 @@ func (c *Client) process(r received) (int, error) {
 		return 0, r.err
 	}
 	channelID, msg := r.channelID, r.msg
+	// Under Standard RDP Security the header tells heartbeats, auto-detect
+	// requests and late licensing PDUs apart; none of them are share PDUs.
+	if !msg.FastPath && msg.SecFlags&(sec.FlagHeartbeat|sec.FlagAutodetectReq|sec.FlagLicensePkt|sec.FlagRedirectionPkt) != 0 {
+		return 0, nil
+	}
 	if !msg.FastPath && c.handleChannelData(channelID, msg.Payload) {
 		if err := c.channelErr; err != nil {
 			c.channelErr = nil
@@ -197,7 +203,7 @@ func (c *Client) process(r received) (int, error) {
 }
 
 func (c *Client) handleSlowPath(payload []byte) (int, error) {
-	sc, err := pdu.ReadShareControl(c.stripSecHeader(payload))
+	sc, err := pdu.ReadShareControl(payload)
 	if err != nil {
 		return 0, err
 	}

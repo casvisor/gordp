@@ -22,7 +22,12 @@
 package gordp
 
 import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"net"
@@ -34,6 +39,7 @@ import (
 	"github.com/casvisor/gordp/nla"
 	"github.com/casvisor/gordp/pdu"
 	"github.com/casvisor/gordp/rdpdr"
+	"github.com/casvisor/gordp/sec"
 	"github.com/casvisor/gordp/tpkt"
 	"github.com/casvisor/gordp/x224"
 )
@@ -54,6 +60,16 @@ func WithServerCertFingerprint(sha256hex string) Option {
 	return func(c *Client) { c.certFingerprint = sha256hex }
 }
 
+// WithStandardRDPSecurity lets the client fall back to Standard RDP Security
+// (MS-RDPBCGR 5.3) when the server's security layer is set to RDP and it
+// refuses TLS. The traffic is then encrypted with RC4 and the server is only
+// authenticated by the fingerprint of its RSA key, so it is off by default;
+// with a pinned fingerprint a server that used TLS before cannot be
+// downgraded, because the key's fingerprint differs from the certificate's.
+func WithStandardRDPSecurity() Option {
+	return func(c *Client) { c.standardSecurity = true }
+}
+
 // WithDialer opens the connection to the host with dial instead of a direct
 // TCP connection, e.g. through an SSH jump host.
 func WithDialer(dial func(network, addr string) (net.Conn, error)) Option {
@@ -68,6 +84,11 @@ type Client struct {
 	certFingerprint string
 	dial            func(network, addr string) (net.Conn, error)
 
+	standardSecurity bool
+	// fingerprint is the SHA-256 of the server's TLS certificate, or of its
+	// RSA key under Standard RDP Security.
+	fingerprint string
+
 	width   uint16
 	height  uint16
 	scale   uint32
@@ -80,7 +101,7 @@ type Client struct {
 	pendingWidth  uint16
 	pendingHeight uint16
 
-	conn    *tls.Conn
+	conn    net.Conn
 	tpkt    *tpkt.Layer
 	x224    *x224.Layer
 	mcs     *mcs.Layer
@@ -171,122 +192,125 @@ func NewClient(addr, domain, username, password string, opts ...Option) *Client 
 	return c
 }
 
-// Connect runs the handshake up through CredSSP: TCP, the X.224 negotiation
-// selecting CredSSP/NLA, the TLS handshake, then the CredSSP exchange that
-// authenticates and delegates the password.
+// Connect runs the handshake: TCP, the X.224 negotiation, then either TLS and
+// the CredSSP exchange that authenticates and delegates the password, or
+// Standard RDP Security when the server only allows that and the client
+// permits it. MCS, the login, licensing and the capability exchange follow.
 func (c *Client) Connect() error {
 	if err := c.initDrives(); err != nil {
 		return fmt.Errorf("gordp: drive: %w", err)
 	}
-	var tcp net.Conn
-	var err error
-	if c.dial != nil {
-		tcp, err = c.dial("tcp", c.addr)
-	} else {
-		tcp, err = net.DialTimeout("tcp", c.addr, c.timeout)
-	}
+	tcp, err := c.dialServer()
 	if err != nil {
-		return fmt.Errorf("gordp: dial %s: %w", c.addr, err)
+		return err
 	}
-	_ = tcp.SetDeadline(time.Now().Add(c.timeout))
-
-	c.tpkt = tpkt.New(tcp)
-	c.x224 = x224.New(c.tpkt)
 
 	// Offer CredSSP (and plain TLS as a fallback the server may downgrade to).
-	if err := c.x224.Connect(x224.ProtocolHybrid | x224.ProtocolSSL); err != nil {
+	err = c.x224.Connect(x224.ProtocolHybrid | x224.ProtocolSSL)
+	if errors.Is(err, x224.ErrStandardRDPSecurity) && c.standardSecurity {
+		// The server answered with a failure and closes the connection, so
+		// ask again for Standard RDP Security on a new one.
+		_ = tcp.Close()
+		if tcp, err = c.dialServer(); err != nil {
+			return err
+		}
+		err = c.x224.Connect(x224.ProtocolRDP)
+	}
+	if err != nil {
 		_ = tcp.Close()
 		return err
 	}
 
-	tlsConn := tls.Client(tcp, &tls.Config{
-		InsecureSkipVerify: true, // RDP hosts use self-signed certs; pinning is checked below.
-		MinVersion:         tls.VersionTLS12,
-		// Windows 11 aborts CredSSP over TLS 1.3 with an internal_error alert.
-		MaxVersion: tls.VersionTLS12,
-	})
-	if err := tlsConn.Handshake(); err != nil {
-		_ = tcp.Close()
-		return fmt.Errorf("gordp: tls handshake: %w", err)
-	}
-	if err := c.verifyCert(tlsConn); err != nil {
-		_ = tlsConn.Close()
-		return err
-	}
-	c.conn = tlsConn
-	c.tpkt.SetConn(tlsConn)
-
-	if c.x224.SelectedProtocol&x224.ProtocolHybrid != 0 {
-		if err := nla.Authenticate(tlsConn, c.creds); err != nil {
+	standard := c.x224.SelectedProtocol&(x224.ProtocolSSL|x224.ProtocolHybrid|x224.ProtocolHybridEx) == 0
+	if standard {
+		if !c.standardSecurity {
+			_ = tcp.Close()
+			return x224.ErrStandardRDPSecurity
+		}
+		c.conn = tcp
+	} else {
+		tlsConn := tls.Client(tcp, &tls.Config{
+			InsecureSkipVerify: true, // RDP hosts use self-signed certs; pinning is checked below.
+			MinVersion:         tls.VersionTLS12,
+			// Windows 11 aborts CredSSP over TLS 1.3 with an internal_error alert.
+			MaxVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.Handshake(); err != nil {
+			_ = tcp.Close()
+			return fmt.Errorf("gordp: tls handshake: %w", err)
+		}
+		if err := c.verifyCert(tlsConn); err != nil {
 			_ = tlsConn.Close()
 			return err
+		}
+		c.conn = tlsConn
+		c.tpkt.SetConn(tlsConn)
+
+		if c.x224.SelectedProtocol&x224.ProtocolHybrid != 0 {
+			if err := nla.Authenticate(tlsConn, c.creds); err != nil {
+				_ = tlsConn.Close()
+				return err
+			}
 		}
 	}
 
 	// MCS: GCC conference create, erect domain, attach user, join channels.
 	c.vc = &vcState{requested: requestedChannels()}
 	c.mcs = mcs.New(c.x224)
-	if err := c.mcs.Connect(mcs.ClientConfig{
+	cfg := mcs.ClientConfig{
 		DesktopWidth:     c.width,
 		DesktopHeight:    c.height,
 		ScaleFactor:      c.scale,
 		GFX:              c.gfx != nil,
 		SelectedProtocol: c.x224.SelectedProtocol,
 		Channels:         c.vc.requested,
-	}); err != nil {
-		_ = tlsConn.Close()
+	}
+	if standard {
+		cfg.EncryptionMethods = sec.ClientMethods
+	}
+	if err := c.mcs.Connect(cfg); err != nil {
+		_ = c.conn.Close()
 		return err
 	}
 	c.initChannels()
 
+	if standard {
+		if err := c.exchangeKeys(); err != nil {
+			_ = c.conn.Close()
+			return err
+		}
+	}
+
 	// Client Info PDU (login) on the I/O channel, then the licensing exchange.
-	info := pdu.BuildClientInfo(pdu.LoginInfo{
+	info := pdu.BuildClientInfoBody(pdu.LoginInfo{
 		Domain:   c.creds.Domain,
 		Username: c.creds.Username,
 		Password: c.creds.Password,
 	})
-	if err := c.mcs.Send(c.mcs.Server.IOChannelID, info); err != nil {
-		_ = tlsConn.Close()
+	if err := c.mcs.SendSec(c.mcs.Server.IOChannelID, sec.FlagInfoPkt, true, info); err != nil {
+		_ = c.conn.Close()
 		return fmt.Errorf("gordp: send client info: %w", err)
 	}
 	if err := c.licensing(); err != nil {
-		_ = tlsConn.Close()
+		_ = c.conn.Close()
 		return err
 	}
 
 	// Capability exchange (demand/confirm active) and finalization.
 	if err := c.activate(); err != nil {
-		_ = tlsConn.Close()
+		_ = c.conn.Close()
 		return err
 	}
 
 	// Clear the handshake deadline; from here on PDUs are read in the
 	// background and the pump waits on them.
-	_ = tlsConn.SetDeadline(time.Time{})
+	_ = c.conn.SetDeadline(time.Time{})
 	c.startReader()
 	return nil
 }
 
-// needSecHeader reports whether share PDUs carry a basic security header, which
-// they do only when the server negotiated RDP-level encryption (rare over TLS).
-func (c *Client) needSecHeader() bool {
-	s := c.mcs.Server
-	return s != nil && (s.EncryptionLevel != 0 || s.EncryptionMethod != 0)
-}
-
-func (c *Client) stripSecHeader(payload []byte) []byte {
-	if c.needSecHeader() && len(payload) >= 4 {
-		return payload[4:]
-	}
-	return payload
-}
-
-// sendIO sends a share PDU on the I/O channel, prepending a basic security
-// header when the server requires one.
+// sendIO sends a share PDU on the I/O channel.
 func (c *Client) sendIO(sharePDU []byte) error {
-	if c.needSecHeader() {
-		sharePDU = append([]byte{0, 0, 0, 0}, sharePDU...)
-	}
 	return c.mcs.Send(c.mcs.Server.IOChannelID, sharePDU)
 }
 
@@ -379,7 +403,7 @@ func (c *Client) waitDemandActive() (uint32, error) {
 		if msg.FastPath {
 			continue
 		}
-		sc, err := pdu.ReadShareControl(c.stripSecHeader(msg.Payload))
+		sc, err := pdu.ReadShareControl(msg.Payload)
 		if err != nil {
 			return 0, err
 		}
@@ -406,7 +430,7 @@ func (c *Client) waitFontMap() error {
 		if msg.FastPath {
 			continue
 		}
-		sc, err := pdu.ReadShareControl(c.stripSecHeader(msg.Payload))
+		sc, err := pdu.ReadShareControl(msg.Payload)
 		if err != nil {
 			return err
 		}
@@ -425,8 +449,11 @@ func (c *Client) waitFontMap() error {
 	return fmt.Errorf("gordp: did not receive font map")
 }
 
-// licensing reads licensing PDUs until the server lets the session proceed.
+// licensing reads licensing PDUs until the server lets the session proceed,
+// answering a License Request and a Platform Challenge when the server runs
+// the licensing exchange (MS-RDPELE) instead of accepting the client at once.
 func (c *Client) licensing() error {
+	var keys *licenseKeys
 	for i := 0; i < 8; i++ {
 		_, msg, err := c.mcs.Receive()
 		if err != nil {
@@ -435,15 +462,89 @@ func (c *Client) licensing() error {
 		if msg.FastPath {
 			continue
 		}
-		done, err := pdu.ParseLicensing(msg.Payload)
+		payload := msg.Payload
+		encrypt := false
+		if c.mcs.Sec != nil {
+			encrypt = msg.SecFlags&sec.FlagLicenseEncrypt != 0
+		} else {
+			if len(payload) < 4 {
+				return fmt.Errorf("gordp: licensing pdu too short")
+			}
+			payload = payload[4:] // basic security header
+		}
+		m, err := pdu.ReadLicensing(payload)
 		if err != nil {
 			return err
 		}
-		if done {
+		if m.Done {
 			return nil
+		}
+		var reply []byte
+		switch m.Type {
+		case pdu.LicenseRequest:
+			if keys, reply, err = c.newLicenseRequest(m); err != nil {
+				return err
+			}
+		case pdu.PlatformChallenge:
+			if keys == nil {
+				return fmt.Errorf("license: platform challenge before a license request")
+			}
+			reply = keys.challengeResponse(m.EncryptedChallenge, c.creds.Username)
+		default:
+			continue
+		}
+		if err := c.mcs.SendSec(c.mcs.Server.IOChannelID, sec.FlagLicensePkt, encrypt, reply); err != nil {
+			return fmt.Errorf("gordp: send licensing: %w", err)
 		}
 	}
 	return fmt.Errorf("gordp: licensing did not complete")
+}
+
+// clientName is the client and machine name the server sees.
+const clientName = "gordp"
+
+type licenseKeys struct {
+	macSalt []byte
+	key     []byte
+}
+
+func (c *Client) newLicenseRequest(m *pdu.LicenseMessage) (*licenseKeys, []byte, error) {
+	cert := m.ServerCertificate
+	if len(cert) == 0 {
+		cert = c.mcs.Server.ServerCertificate
+	}
+	if len(cert) == 0 {
+		return nil, nil, fmt.Errorf("license: the server sent no certificate for the licensing exchange")
+	}
+	pub, err := sec.ParseServerCertificate(cert)
+	if err != nil {
+		return nil, nil, fmt.Errorf("license: server certificate: %w", err)
+	}
+	clientRandom := make([]byte, 32)
+	preMaster := make([]byte, 48)
+	if _, err := rand.Read(clientRandom); err != nil {
+		return nil, nil, err
+	}
+	if _, err := rand.Read(preMaster); err != nil {
+		return nil, nil, err
+	}
+	encrypted := append(sec.RSAEncrypt(pub, preMaster), make([]byte, 8)...)
+	macSalt, key := sec.LicenseKeys(clientRandom, m.ServerRandom, preMaster)
+	reply := pdu.BuildNewLicenseRequest(clientRandom, encrypted, c.creds.Username, clientName)
+	return &licenseKeys{macSalt: macSalt, key: key}, reply, nil
+}
+
+// challengeResponse decrypts the platform challenge and answers it with the
+// client's hardware ID, both encrypted and covered by one MAC.
+func (k *licenseKeys) challengeResponse(encryptedChallenge []byte, user string) []byte {
+	challenge := sec.RC4(k.key, encryptedChallenge)
+	data := pdu.PlatformChallengeResponseData(challenge)
+	sum := sha256.Sum256([]byte(clientName + "/" + user))
+	hwid := make([]byte, 20)
+	binary.LittleEndian.PutUint32(hwid, pdu.PlatformID)
+	copy(hwid[4:], sum[:16])
+	mac := sec.LicenseMAC(k.macSalt, append(bytes.Clone(data), hwid...))
+	return pdu.BuildPlatformChallengeResponse(sec.RC4(k.key, data), sec.RC4(k.key, hwid), mac)
 }
 
 // Active reports whether the capability exchange and finalization completed, so
@@ -486,4 +587,65 @@ func (c *Client) Close() error {
 // SelectedProtocol reports which security protocol the server chose.
 func (c *Client) SelectedProtocol() uint32 {
 	return c.x224.SelectedProtocol
+}
+
+// dialServer opens the TCP connection and the TPKT and X.224 layers on it.
+func (c *Client) dialServer() (net.Conn, error) {
+	var tcp net.Conn
+	var err error
+	if c.dial != nil {
+		tcp, err = c.dial("tcp", c.addr)
+	} else {
+		tcp, err = net.DialTimeout("tcp", c.addr, c.timeout)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("gordp: dial %s: %w", c.addr, err)
+	}
+	_ = tcp.SetDeadline(time.Now().Add(c.timeout))
+	c.tpkt = tpkt.New(tcp)
+	c.x224 = x224.New(c.tpkt)
+	return tcp, nil
+}
+
+// exchangeKeys sends the client random under the server's RSA key and turns on
+// Standard RDP Security for every PDU that follows (MS-RDPBCGR 5.3.4).
+func (c *Client) exchangeKeys() error {
+	server := c.mcs.Server
+	if server.EncryptionMethod == 0 {
+		return fmt.Errorf("gordp: the server selected no encryption method")
+	}
+	pub, err := sec.ParseServerCertificate(server.ServerCertificate)
+	if err != nil {
+		return fmt.Errorf("gordp: server certificate: %w", err)
+	}
+	c.fingerprint = sec.Fingerprint(pub)
+	if err := c.checkFingerprint(c.fingerprint); err != nil {
+		return err
+	}
+
+	clientRandom := make([]byte, 32)
+	if _, err := rand.Read(clientRandom); err != nil {
+		return err
+	}
+	encrypted := sec.RSAEncrypt(pub, clientRandom)
+	size := len(encrypted) + 8
+	body := []byte{byte(size), byte(size >> 8), byte(size >> 16), byte(size >> 24)}
+	body = append(body, encrypted...)
+	body = append(body, make([]byte, 8)...)
+	if err := c.mcs.SendSec(server.IOChannelID, sec.FlagExchangePkt|sec.FlagLicenseEncrypt, false, body); err != nil {
+		return fmt.Errorf("gordp: send security exchange: %w", err)
+	}
+
+	ctx, err := sec.NewClient(server.EncryptionMethod, clientRandom, server.ServerRandom)
+	if err != nil {
+		return err
+	}
+	c.mcs.Sec = ctx
+	return nil
+}
+
+// StandardRDPSecurity reports whether the connection uses Standard RDP
+// Security instead of TLS.
+func (c *Client) StandardRDPSecurity() bool {
+	return c.mcs != nil && c.mcs.Sec != nil
 }

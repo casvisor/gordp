@@ -28,18 +28,20 @@ import (
 )
 
 // Security protocols advertised in the RDP negotiation request (MS-RDPBCGR
-// 2.2.1.1.1). We never offer PROTOCOL_RDP (standard RDP security) because it
-// keeps credentials in weak RC4 and has no server authentication.
+// 2.2.1.1.1). PROTOCOL_RDP (Standard RDP Security) keeps credentials in weak
+// RC4 and has no server authentication, so it is only asked for when the
+// server refuses the others and the client allows it.
 const (
+	ProtocolRDP      uint32 = 0x00000000
 	ProtocolSSL      uint32 = 0x00000001
 	ProtocolHybrid   uint32 = 0x00000002
 	ProtocolHybridEx uint32 = 0x00000008
 )
 
-// ErrStandardRDPSecurity is returned when the server only accepts standard RDP
-// security, which happens when its security layer is set to RDP and Network
+// ErrStandardRDPSecurity is returned when the server only accepts Standard RDP
+// Security, which happens when its security layer is set to RDP and Network
 // Level Authentication is not required.
-var ErrStandardRDPSecurity = errors.New("x224: the server only allows the standard RDP security layer, which is not supported; on the server, require Network Level Authentication, or set the RDP security layer to Negotiate or SSL (TLS)")
+var ErrStandardRDPSecurity = errors.New("x224: the server only allows the standard RDP security layer, which is not enabled on the client; on the server, require Network Level Authentication, or set the RDP security layer to Negotiate or SSL (TLS)")
 
 const (
 	tpduConnectionRequest = 0xE0
@@ -122,9 +124,10 @@ func (l *Layer) readConnectionConfirm() error {
 
 	// The negotiation response/failure is optional but Windows always sends
 	// it when the client asked for something other than standard RDP. A
-	// server that leaves it out only speaks standard RDP security.
+	// server that leaves it out only speaks Standard RDP Security.
 	if r.Remaining() == 0 {
-		return ErrStandardRDPSecurity
+		l.SelectedProtocol = ProtocolRDP
+		return nil
 	}
 
 	negType, err := r.ReadByte()
@@ -144,9 +147,6 @@ func (l *Layer) readConnectionConfirm() error {
 
 	switch negType {
 	case negTypeResponse:
-		if value&(ProtocolSSL|ProtocolHybrid|ProtocolHybridEx) == 0 {
-			return ErrStandardRDPSecurity
-		}
 		l.SelectedProtocol = value
 		return nil
 	case negTypeFailure:
@@ -157,6 +157,11 @@ func (l *Layer) readConnectionConfirm() error {
 	default:
 		return fmt.Errorf("x224: unexpected negotiation type 0x%02x", negType)
 	}
+}
+
+// WriteRaw writes a PDU that is not X.224 framed, such as fast-path input.
+func (l *Layer) WriteRaw(b []byte) error {
+	return l.tpkt.WriteRaw(b)
 }
 
 // Send wraps payload in an X.224 data header and sends it.

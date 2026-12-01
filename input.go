@@ -36,10 +36,9 @@ func (b MouseButton) flag() uint16 {
 	}
 }
 
-// sendInput writes a fast-path input PDU directly to the transport.
+// sendInput writes fast-path input PDUs directly to the transport.
 func (c *Client) sendInput(events ...[]byte) error {
-	_, err := c.conn.Write(pdu.BuildFastPathInput(events))
-	return err
+	return c.mcs.SendFastPathInput(events)
 }
 
 // MouseMove moves the pointer to (x, y).
