@@ -21,6 +21,10 @@ tested against a default-configuration Windows Server 2022:
 - [x] TPKT framing and fast-path PDU detection
 - [x] X.224 connection negotiation (requests CredSSP / TLS)
 - [x] TLS transport with optional certificate pinning
+- [x] Legacy TLS (opt-in with `WithLegacyTLS`) for old Windows servers: a failed
+      TLS 1.2 handshake is retried with TLS 1.0 and 1.1 and the RSA key
+      exchange, 3DES and RC4 cipher suites, then falls back to Standard RDP
+      Security when that is enabled too
 - [x] Standard RDP Security (opt-in with `WithStandardRDPSecurity`) for servers
       whose security layer is set to RDP: RSA key exchange, RC4 at the 40, 56
       and 128-bit levels, Triple DES at the FIPS level, MACs and key updates,

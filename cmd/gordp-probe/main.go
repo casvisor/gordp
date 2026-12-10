@@ -48,6 +48,7 @@ func main() {
 	size := flag.String("size", "", "initial desktop size WxH (default 1024x768)")
 	scale := flag.Int("scale", 0, "desktop scale factor in percent (100 to 500)")
 	standard := flag.Bool("standard", false, "fall back to Standard RDP Security when the server refuses TLS")
+	legacy := flag.Bool("legacy-tls", false, "retry a failed TLS handshake with TLS 1.0 and 1.1 and legacy cipher suites")
 	flag.Parse()
 
 	if *addr == "" || *user == "" {
@@ -70,6 +71,9 @@ func main() {
 	pointers := 0
 	if *standard {
 		opts = append(opts, gordp.WithStandardRDPSecurity())
+	}
+	if *legacy {
+		opts = append(opts, gordp.WithLegacyTLS())
 	}
 	c := gordp.NewClient(*addr, *domain, *user, *pass, opts...)
 	c.OnPointer = func(p *gordp.Pointer) {

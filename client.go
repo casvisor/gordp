@@ -31,6 +31,7 @@ import (
 	"fmt"
 	"image"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -70,6 +71,15 @@ func WithStandardRDPSecurity() Option {
 	return func(c *Client) { c.standardSecurity = true }
 }
 
+// WithLegacyTLS lets the client retry a failed TLS handshake with TLS 1.0 and
+// 1.1 and the RSA key exchange, 3DES and RC4 cipher suites, for old Windows
+// servers that never got TLS 1.2 or its cipher suites. Servers that complete
+// the TLS 1.2 handshake never see the legacy offer, and the certificate is
+// still checked against the pinned fingerprint.
+func WithLegacyTLS() Option {
+	return func(c *Client) { c.legacyTLS = true }
+}
+
 // WithDialer opens the connection to the host with dial instead of a direct
 // TCP connection, e.g. through an SSH jump host.
 func WithDialer(dial func(network, addr string) (net.Conn, error)) Option {
@@ -85,6 +95,7 @@ type Client struct {
 	dial            func(network, addr string) (net.Conn, error)
 
 	standardSecurity bool
+	legacyTLS        bool
 	// fingerprint is the SHA-256 of the server's TLS certificate, or of its
 	// RSA key under Standard RDP Security.
 	fingerprint string
@@ -200,45 +211,12 @@ func (c *Client) Connect() error {
 	if err := c.initDrives(); err != nil {
 		return fmt.Errorf("gordp: drive: %w", err)
 	}
-	tcp, err := c.dialServer()
+	standard, tlsConn, err := c.negotiate()
 	if err != nil {
 		return err
 	}
 
-	// Offer CredSSP (and plain TLS as a fallback the server may downgrade to).
-	err = c.x224.Connect(x224.ProtocolHybrid | x224.ProtocolSSL)
-	if errors.Is(err, x224.ErrStandardRDPSecurity) && c.standardSecurity {
-		// The server answered with a failure and closes the connection, so
-		// ask again for Standard RDP Security on a new one.
-		_ = tcp.Close()
-		if tcp, err = c.dialServer(); err != nil {
-			return err
-		}
-		err = c.x224.Connect(x224.ProtocolRDP)
-	}
-	if err != nil {
-		_ = tcp.Close()
-		return err
-	}
-
-	standard := c.x224.SelectedProtocol&(x224.ProtocolSSL|x224.ProtocolHybrid|x224.ProtocolHybridEx) == 0
-	if standard {
-		if !c.standardSecurity {
-			_ = tcp.Close()
-			return x224.ErrStandardRDPSecurity
-		}
-		c.conn = tcp
-	} else {
-		tlsConn := tls.Client(tcp, &tls.Config{
-			InsecureSkipVerify: true, // RDP hosts use self-signed certs; pinning is checked below.
-			MinVersion:         tls.VersionTLS12,
-			// Windows 11 aborts CredSSP over TLS 1.3 with an internal_error alert.
-			MaxVersion: tls.VersionTLS12,
-		})
-		if err := tlsConn.Handshake(); err != nil {
-			_ = tcp.Close()
-			return fmt.Errorf("gordp: tls handshake: %w", err)
-		}
+	if !standard {
 		if err := c.verifyCert(tlsConn); err != nil {
 			_ = tlsConn.Close()
 			return err
@@ -590,6 +568,138 @@ func (c *Client) SelectedProtocol() uint32 {
 }
 
 // dialServer opens the TCP connection and the TPKT and X.224 layers on it.
+// negotiate opens the connection and settles the security layer: CredSSP or
+// TLS with TLS 1.2, then, when the TLS handshake fails, TLS with the legacy
+// versions and cipher suites, then Standard RDP Security, each as far as the
+// options allow. It returns the TLS connection, or reports that the
+// connection uses Standard RDP Security.
+func (c *Client) negotiate() (bool, *tls.Conn, error) {
+	tcp, err := c.dialServer()
+	if err != nil {
+		return false, nil, err
+	}
+
+	// Offer CredSSP (and plain TLS as a fallback the server may downgrade to).
+	err = c.x224.Connect(x224.ProtocolHybrid | x224.ProtocolSSL)
+	if errors.Is(err, x224.ErrStandardRDPSecurity) && c.standardSecurity {
+		// The server answered with a failure and closes the connection, so
+		// ask again for Standard RDP Security on a new one.
+		_ = tcp.Close()
+		return true, nil, c.connectStandard()
+	}
+	if err != nil {
+		_ = tcp.Close()
+		return false, nil, err
+	}
+	if c.x224.SelectedProtocol&(x224.ProtocolSSL|x224.ProtocolHybrid|x224.ProtocolHybridEx) == 0 {
+		if !c.standardSecurity {
+			_ = tcp.Close()
+			return false, nil, x224.ErrStandardRDPSecurity
+		}
+		c.conn = tcp
+		return true, nil, nil
+	}
+
+	tlsConn, err := c.handshakeTLS(tcp, false)
+	if err == nil {
+		return false, tlsConn, nil
+	}
+	if c.legacyTLS {
+		// A failed handshake leaves the connection unusable, so negotiate
+		// again on a new one.
+		if tlsConn, err = c.retryLegacyTLS(); err == nil {
+			return false, tlsConn, nil
+		}
+	} else {
+		err = fmt.Errorf("%w; the server may only support TLS 1.0 or 1.1 or legacy cipher suites, which are not enabled on the client", err)
+	}
+	if c.standardSecurity {
+		// A server whose TLS is broken may still accept Standard RDP
+		// Security when it does not require Network Level Authentication.
+		stdErr := c.connectStandard()
+		if stdErr == nil {
+			return true, nil, nil
+		}
+		err = fmt.Errorf("%w; standard RDP security: %v", err, stdErr)
+	}
+	return false, nil, err
+}
+
+// retryLegacyTLS negotiates CredSSP or TLS again on a new connection and runs
+// the TLS handshake with the legacy versions and cipher suites.
+func (c *Client) retryLegacyTLS() (*tls.Conn, error) {
+	tcp, err := c.dialServer()
+	if err != nil {
+		return nil, err
+	}
+	if err = c.x224.Connect(x224.ProtocolHybrid | x224.ProtocolSSL); err != nil {
+		_ = tcp.Close()
+		return nil, err
+	}
+	if c.x224.SelectedProtocol&(x224.ProtocolSSL|x224.ProtocolHybrid|x224.ProtocolHybridEx) == 0 {
+		_ = tcp.Close()
+		return nil, fmt.Errorf("gordp: the server selected standard RDP security on the second attempt")
+	}
+	return c.handshakeTLS(tcp, true)
+}
+
+// connectStandard asks for Standard RDP Security on a new connection.
+func (c *Client) connectStandard() error {
+	tcp, err := c.dialServer()
+	if err != nil {
+		return err
+	}
+	if err = c.x224.Connect(x224.ProtocolRDP); err != nil {
+		_ = tcp.Close()
+		return err
+	}
+	if c.x224.SelectedProtocol != x224.ProtocolRDP {
+		_ = tcp.Close()
+		return fmt.Errorf("gordp: the server selected protocol 0x%x instead of standard RDP security", c.x224.SelectedProtocol)
+	}
+	c.conn = tcp
+	return nil
+}
+
+// handshakeTLS runs the TLS handshake on tcp, closing it on failure.
+func (c *Client) handshakeTLS(tcp net.Conn, legacy bool) (*tls.Conn, error) {
+	cfg := &tls.Config{
+		InsecureSkipVerify: true, // RDP hosts use self-signed certs; pinning is checked after the handshake.
+		MinVersion:         tls.VersionTLS12,
+		// Windows 11 aborts CredSSP over TLS 1.3 with an internal_error alert.
+		MaxVersion: tls.VersionTLS12,
+	}
+	if legacy {
+		cfg.MinVersion = tls.VersionTLS10
+		cfg.CipherSuites = legacyCipherSuites()
+	}
+	tlsConn := tls.Client(tcp, cfg)
+	if err := tlsConn.Handshake(); err != nil {
+		_ = tcp.Close()
+		if legacy {
+			return nil, fmt.Errorf("gordp: tls handshake with TLS 1.0 to 1.2 and legacy cipher suites: %w", err)
+		}
+		return nil, fmt.Errorf("gordp: tls handshake: %w", err)
+	}
+	return tlsConn, nil
+}
+
+// legacyCipherSuites lists every TLS 1.0 to 1.2 cipher suite Go implements,
+// including the RSA key exchange, 3DES and RC4 ones that it no longer offers
+// by default and that Windows Server 2003 and 2008 servers depend on. Go
+// orders them itself, so the secure ones stay preferred.
+func legacyCipherSuites() []uint16 {
+	var ids []uint16
+	for _, list := range [][]*tls.CipherSuite{tls.CipherSuites(), tls.InsecureCipherSuites()} {
+		for _, s := range list {
+			if !slices.Contains(s.SupportedVersions, tls.VersionTLS13) {
+				ids = append(ids, s.ID)
+			}
+		}
+	}
+	return ids
+}
+
 func (c *Client) dialServer() (net.Conn, error) {
 	var tcp net.Conn
 	var err error
